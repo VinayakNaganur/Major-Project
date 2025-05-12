@@ -1,2 +1,4 @@
 # Major-Project
-Sab idar bhejo
+```bash
+Jai shree ram
+```
