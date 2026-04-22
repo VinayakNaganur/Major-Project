@@ -96,6 +96,7 @@ async def create_analysis(
     db_report = models.Report(
         user_id=current_user.id,
         image_filename=img_filename,
+        heatmap_filename=heatmap_filename if heatmap_bytes else None,
         scan_type=resolved_scan_type,
         prediction=prediction_label,
         confidence=float(max_conf * 100),

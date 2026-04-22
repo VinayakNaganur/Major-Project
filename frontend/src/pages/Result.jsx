@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
-import { scanAPI, mockReports } from '../services/api';
+import { scanAPI, mockReports, getFileUrl } from '../services/api';
 import SeverityBadge from '../components/SeverityBadge';
 import ConfidenceChart from '../components/ConfidenceChart';
 import LoadingSpinner from '../components/LoadingSpinner';
@@ -171,36 +171,76 @@ const Result = () => {
         </div>
 
         {/* Main Result Card */}
-        <div className="card p-8 mb-6 animate-slide-up">
-          <div className="grid md:grid-cols-2 gap-8">
-            {/* Left: Details */}
-            <div className="space-y-5">
-              <div>
-                <p className="label">Scan Type</p>
-                <p className="text-lg font-semibold text-slate-800 dark:text-slate-100">{result.scan_type}</p>
-              </div>
-              <div>
-                <p className="label">Detected Condition</p>
-                <p className="text-xl font-bold text-slate-800 dark:text-slate-100">
-                  {result.disease_detected || result.detected_issue}
-                </p>
-              </div>
-              <div>
-                <p className="label">Severity Level</p>
-                <SeverityBadge severity={result.severity} />
-              </div>
-              <div>
-                <p className="label">Analysis Date</p>
-                <p className="text-slate-700 dark:text-slate-300 font-medium">
-                  {result.created_at ? format(new Date(result.created_at), 'MMMM dd, yyyy · hh:mm a') : 'N/A'}
-                </p>
+        <div className="card p-0 mb-6 overflow-hidden animate-slide-up">
+          {/* Images Section */}
+          <div className="grid grid-cols-1 md:grid-cols-2 bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+            {/* Original Image */}
+            <div className="p-4 border-r border-slate-800">
+              <p className="text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Original Scan</p>
+              <div className="aspect-square rounded-xl overflow-hidden bg-black flex items-center justify-center group relative">
+                <img 
+                  src={getFileUrl(result.image_filename)} 
+                  alt="Original Scan" 
+                  className="max-w-full max-h-full object-contain"
+                />
               </div>
             </div>
+            
+            {/* Heatmap (Grad-CAM) */}
+            <div className="p-4">
+              <p className="text-xs font-bold text-sky-400 mb-2 uppercase tracking-wider">
+                {result.scan_type === 'xray' ? 'AI Localization (Heatmap)' : 'AI Focus Region'}
+              </p>
+              <div className="aspect-square rounded-xl overflow-hidden bg-black flex items-center justify-center relative">
+                {result.heatmap_filename ? (
+                  <img 
+                    src={getFileUrl(result.heatmap_filename)} 
+                    alt="AI Heatmap" 
+                    className="max-w-full max-h-full object-contain"
+                  />
+                ) : (
+                  <div className="text-center p-6">
+                    <div className="text-3xl mb-2">🧊</div>
+                    <p className="text-slate-500 text-xs italic">
+                      Heatmap localization is only available for X-Ray modalities in the current version.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
 
-            {/* Right: Confidence Chart */}
-            <div className="flex flex-col items-center justify-center">
-              <p className="label text-center mb-4">AI Confidence Score</p>
-              <ConfidenceChart score={result.confidence || 85} />
+          <div className="p-8">
+            <div className="grid md:grid-cols-2 gap-8">
+              {/* Left: Details */}
+              <div className="space-y-5">
+                <div>
+                  <p className="label">Scan Type</p>
+                  <p className="text-lg font-semibold text-slate-800 dark:text-slate-100">{result.scan_type}</p>
+                </div>
+                <div>
+                  <p className="label">Detected Condition</p>
+                  <p className="text-xl font-bold text-slate-800 dark:text-slate-100">
+                    {result.disease_detected || result.detected_issue}
+                  </p>
+                </div>
+                <div>
+                  <p className="label">Severity Level</p>
+                  <SeverityBadge severity={result.severity} />
+                </div>
+                <div>
+                  <p className="label">Analysis Date</p>
+                  <p className="text-slate-700 dark:text-slate-300 font-medium">
+                    {result.created_at ? format(new Date(result.created_at), 'MMMM dd, yyyy · hh:mm a') : 'N/A'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Right: Confidence Chart */}
+              <div className="flex flex-col items-center justify-center">
+                <p className="label text-center mb-4">AI Confidence Score</p>
+                <ConfidenceChart score={result.confidence || 85} />
+              </div>
             </div>
           </div>
         </div>

@@ -89,6 +89,17 @@ export const scanAPI = {
     api.get(`/reports/${id}/download-pdf`, { responseType: 'blob' }),
 };
 
+/**
+ * Get full URL for an uploaded file
+ */
+export const getFileUrl = (filename) => {
+  if (!filename) return null;
+  const baseUrl = import.meta.env.VITE_API_URL || '';
+  // If we have a proxy, we use /api/uploads. If not, we use the direct backend URL.
+  const prefix = baseUrl ? `${baseUrl}/uploads` : '/api/uploads';
+  return `${prefix}/${filename}`;
+};
+
 // ─── Mock data for development (used when backend is not available) ────────────
 export const mockReports = [
   {

@@ -22,6 +22,7 @@ class Report(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     
     image_filename = Column(String)
+    heatmap_filename = Column(String, nullable=True)
     scan_type = Column(String) # xray, ct, mri
     
     prediction = Column(String) # normal, abnormal

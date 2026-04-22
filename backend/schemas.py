@@ -44,6 +44,7 @@ class ReportResponse(ReportBase):
     user_id: int
     created_at: datetime
     image_filename: str
+    heatmap_filename: Optional[str] = None
     pdf_filename: Optional[str] = None
 
     class Config:

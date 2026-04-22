@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
-import { scanAPI, mockReports } from '../services/api';
+import { scanAPI, mockReports, getFileUrl } from '../services/api';
 import SeverityBadge from '../components/SeverityBadge';
 import ConfidenceChart from '../components/ConfidenceChart';
 import LoadingSpinner from '../components/LoadingSpinner';
@@ -120,34 +120,56 @@ const ReportDetails = () => {
         </div>
 
         {/* Report Header Card */}
-        <div className="card p-8 mb-6">
-          <div className="flex items-start justify-between gap-4 mb-6">
-            <div>
-              <h1 className="text-2xl font-bold text-slate-800 dark:text-slate-100 mb-2">{report.disease_detected || report.detected_issue}</h1>
-              <p className="text-slate-500 dark:text-slate-400 text-sm">
-                {report.scan_type} · {report.created_at ? format(new Date(report.created_at), 'MMMM dd, yyyy') : 'N/A'}
-              </p>
+        <div className="card p-0 mb-6 overflow-hidden">
+          {/* Images Section */}
+          <div className="grid grid-cols-1 md:grid-cols-2 bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+            <div className="p-4 border-r border-slate-800">
+              <p className="text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Original Scan</p>
+              <div className="aspect-square rounded-xl overflow-hidden bg-black flex items-center justify-center">
+                <img src={getFileUrl(report.image_filename)} alt="Original" className="max-w-full max-h-full object-contain" />
+              </div>
             </div>
-            <SeverityBadge severity={report.severity} />
+            <div className="p-4">
+              <p className="text-xs font-bold text-sky-400 mb-2 uppercase tracking-wider">AI Heatmap</p>
+              <div className="aspect-square rounded-xl overflow-hidden bg-black flex items-center justify-center">
+                {report.heatmap_filename ? (
+                  <img src={getFileUrl(report.heatmap_filename)} alt="Heatmap" className="max-w-full max-h-full object-contain" />
+                ) : (
+                  <div className="text-slate-500 text-xs italic text-center p-6">No heatmap available for this scan type.</div>
+                )}
+              </div>
+            </div>
           </div>
 
-          <div className="grid md:grid-cols-2 gap-8">
-            <div className="space-y-4">
-              {[
-                { label: 'Report ID', value: report.id },
-                { label: 'Scan Type', value: report.scan_type },
-                { label: 'Detected Issue', value: report.disease_detected || report.detected_issue },
-                { label: 'Analysis Time', value: report.created_at ? format(new Date(report.created_at), 'hh:mm a') : 'N/A' },
-              ].map(({ label, value }) => (
-                <div key={label}>
-                  <p className="label">{label}</p>
-                  <p className="font-medium text-slate-800 dark:text-slate-100 text-sm">{value || 'N/A'}</p>
-                </div>
-              ))}
+          <div className="p-8">
+            <div className="flex items-start justify-between gap-4 mb-6">
+              <div>
+                <h1 className="text-2xl font-bold text-slate-800 dark:text-slate-100 mb-2">{report.disease_detected || report.detected_issue}</h1>
+                <p className="text-slate-500 dark:text-slate-400 text-sm">
+                  {report.scan_type} · {report.created_at ? format(new Date(report.created_at), 'MMMM dd, yyyy') : 'N/A'}
+                </p>
+              </div>
+              <SeverityBadge severity={report.severity} />
             </div>
 
-            <div className="flex flex-col items-center justify-center">
-              <ConfidenceChart score={report.confidence || 85} />
+            <div className="grid md:grid-cols-2 gap-8">
+              <div className="space-y-4">
+                {[
+                  { label: 'Report ID', value: report.id },
+                  { label: 'Scan Type', value: report.scan_type },
+                  { label: 'Detected Issue', value: report.disease_detected || report.detected_issue },
+                  { label: 'Analysis Time', value: report.created_at ? format(new Date(report.created_at), 'hh:mm a') : 'N/A' },
+                ].map(({ label, value }) => (
+                  <div key={label}>
+                    <p className="label">{label}</p>
+                    <p className="font-medium text-slate-800 dark:text-slate-100 text-sm">{value || 'N/A'}</p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-col items-center justify-center">
+                <ConfidenceChart score={report.confidence || 85} />
+              </div>
             </div>
           </div>
         </div>
