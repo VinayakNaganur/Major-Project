@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 import models, schemas
 from database import get_db
 from security import get_current_user
-from services.ml_service import analyze_image, detect_scan_type
+from services.ml_service import analyze_image
 from services.report_generator import generate_pdf
 
 router = APIRouter(
@@ -37,30 +37,22 @@ async def create_analysis(
 
     # Auto-detect scan type if not explicitly specified
     resolved_scan_type = scan_type.strip().lower()
-    if resolved_scan_type in ("auto", ""):
-        resolved_scan_type = detect_scan_type(image_bytes)
 
     # Run ML analysis
-    predictions, heatmap_bytes = analyze_image(image_bytes, resolved_scan_type)
+    ml_result, heatmap_bytes = analyze_image(image_bytes, resolved_scan_type)
 
-    if "error" in predictions:
-        raise HTTPException(status_code=500, detail=predictions["error"])
+    if "error" in ml_result:
+        raise HTTPException(status_code=400, detail=ml_result["error"])
 
-    # Basic logic to decide normal/abnormal and top disease
-    # If any prediction > 50% it's abnormal
-    top_disease = max(predictions, key=predictions.get)
-    max_conf = predictions[top_disease]
-    
-    is_abnormal = max_conf > 0.5
-    prediction_label = "abnormal" if is_abnormal else "normal"
-    
-    # Calculate severity and priority based on confidence
-    if max_conf > 0.8:
-        severity, priority = "critical", "high"
-    elif max_conf > 0.5:
-        severity, priority = "high", "medium"
-    else:
-        severity, priority = "low", "low"
+    # Extract new unified format
+    resolved_scan_type = ml_result["scan_type"]
+    top_disease = ml_result["detected_issue"]
+    max_conf = ml_result["confidence"]
+    severity = ml_result["severity"]
+    explanation = ml_result.get("message", "AI-generated result. Not a medical diagnosis.")
+    prediction_label = "abnormal" if ml_result["status"] == "valid" and top_disease != "Normal" else "normal"
+    priority = severity.lower() if severity != "N/A" else "low"
+    is_abnormal = prediction_label == "abnormal"
 
     # Save original image
     file_ext = os.path.splitext(file.filename)[1] or ".jpg"
@@ -81,10 +73,11 @@ async def create_analysis(
         "scan_type": resolved_scan_type,
         "prediction": prediction_label,
         "confidence": float(max_conf * 100),
-        "disease_detected": top_disease if is_abnormal else "None",
-        "findings": predictions,
+        "disease_detected": top_disease,
+        "findings": ml_result,
         "severity": severity,
-        "priority": priority
+        "priority": priority,
+        "explanation": explanation
     }
 
     # Generate PDF Report
@@ -100,10 +93,11 @@ async def create_analysis(
         scan_type=resolved_scan_type,
         prediction=prediction_label,
         confidence=float(max_conf * 100),
-        disease_detected=top_disease if is_abnormal else "None",
-        findings=predictions, # JSON column
+        disease_detected=top_disease,
+        findings=ml_result, # JSON column
         severity=severity,
         priority=priority,
+        explanation=explanation,
         pdf_filename=pdf_filename
     )
     db.add(db_report)
@@ -113,9 +107,16 @@ async def create_analysis(
     return db_report
 
 @router.get("", response_model=list[schemas.ReportResponse])
-def get_user_reports(db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
-    reports = db.query(models.Report).filter(models.Report.user_id == current_user.id).all()
-    return reports
+def get_user_reports(
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    query = db.query(models.Report).filter(models.Report.user_id == current_user.id)
+    query = query.order_by(models.Report.id.desc())
+    if limit > 0:
+        query = query.limit(limit)
+    return query.all()
 
 @router.get("/{report_id}", response_model=schemas.ReportResponse)
 def get_report(report_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):

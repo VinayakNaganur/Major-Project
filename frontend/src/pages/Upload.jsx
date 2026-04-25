@@ -83,10 +83,14 @@ const Upload = () => {
       const analysisId = res.data.analysis_id || res.data.id;
       navigate(`/analyze/${analysisId}`);
     } catch (err) {
-      const errMsg = err.response?.data?.message || 'Upload failed. Using demo mode.';
+      const errMsg = err.response?.data?.detail || err.response?.data?.message || 'Upload failed.';
       toast.error(errMsg);
-      // Navigate with demo ID if backend unavailable
-      navigate(`/analyze/demo-${Date.now()}`);
+      
+      // Navigate to demo mode ONLY if the backend is completely unreachable (Network Error)
+      // Do not navigate to demo mode if the backend actively rejected the file (e.g. 400 Bad Request)
+      if (!err.response || err.code === 'ERR_NETWORK') {
+        navigate(`/analyze/demo-${Date.now()}`);
+      }
     } finally {
       setUploading(false);
     }

@@ -189,7 +189,9 @@ const Result = () => {
             {/* Heatmap (Grad-CAM) */}
             <div className="p-4">
               <p className="text-xs font-bold text-sky-400 mb-2 uppercase tracking-wider">
-                {result.scan_type === 'xray' ? 'AI Localization (Heatmap)' : 'AI Focus Region'}
+                {result.scan_type?.toLowerCase().includes('xray') || result.scan_type?.toLowerCase().includes('x-ray') 
+                  ? 'AI Localization (Heatmap)' 
+                  : 'AI Focus Region'}
               </p>
               <div className="aspect-square rounded-xl overflow-hidden bg-black flex items-center justify-center relative">
                 {result.heatmap_filename ? (

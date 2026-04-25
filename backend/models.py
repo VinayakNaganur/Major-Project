@@ -31,6 +31,7 @@ class Report(Base):
     findings = Column(JSON)
     severity = Column(String) # critical, high, medium, low
     priority = Column(String)
+    explanation = Column(String, nullable=True)
     
     pdf_filename = Column(String)
 

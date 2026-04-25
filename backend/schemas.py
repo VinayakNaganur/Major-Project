@@ -35,6 +35,7 @@ class ReportBase(BaseModel):
     findings: Optional[Any] = None
     severity: Optional[str] = None
     priority: Optional[str] = None
+    explanation: Optional[str] = None
 
 class ReportCreate(ReportBase):
     image_filename: str

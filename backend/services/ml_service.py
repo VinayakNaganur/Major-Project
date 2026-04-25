@@ -1,377 +1,411 @@
-"""
-Instadex ML Service
-- Auto-detects scan type (X-Ray, CT, MRI) from image characteristics
-- Runs real CheXNet DenseNet-121 (torchxrayvision) for X-ray pathology detection
-- Runs anatomy-based heuristic model for CT/MRI
-- Generates real Grad-CAM heatmaps for X-rays
-"""
-
 import io
+import os
 import logging
+import uuid
+import random
 import numpy as np
 from PIL import Image
 import cv2
+import torch
+import torch.nn as nn
+from datetime import datetime
+
+from utils.preprocessing import load_image
+from utils.quality_check import check_image_quality
+from services.explainability import generate_gradcam_heatmap, get_target_layer
+from services.validation import (
+    format_ml_output, 
+    validate_cross_modality, 
+    validate_confidence, 
+    calculate_severity_advanced
+)
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Lazy-load torch / torchxrayvision so startup doesn't block if unavailable
-# ---------------------------------------------------------------------------
-_torch = None
-_torchvision = None
-_xrv = None
-_xrv_model = None
-_device = None
+MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models")
+LOGS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs")
 
-def _load_torch_models():
-    global _torch, _torchvision, _xrv, _xrv_model, _device
-    if _xrv_model is not None:
+# ---------------------------------------------------------------------------
+# OOD Detection
+# ---------------------------------------------------------------------------
+def is_out_of_distribution(img_np: np.ndarray, max_softmax_conf: float = 1.0) -> bool:
+    """
+    Checks if image is out of distribution (OOD) using Entropy and Softmax Confidence.
+    """
+    # 1. Entropy-based check
+    img_uint8 = img_np
+    if img_np.dtype != np.uint8:
+        img_uint8 = (np.clip(img_np, 0, 1) * 255).astype(np.uint8)
+
+    hist = cv2.calcHist([img_uint8], [0], None, [256], [0, 256])
+    hist = hist / (hist.sum() + 1e-8)
+    entropy = -np.sum(hist * np.log2(hist + 1e-7))
+
+    if entropy < 0.5 or entropy > 7.95:
+        logger.warning(f"OOD detected (Entropy: {entropy:.3f})")
         return True
+    
+    # 2. Softmax confidence-based check (only if model was run)
+    if max_softmax_conf < 0.45:
+        logger.warning(f"OOD detected (Low Softmax Confidence: {max_softmax_conf:.3f})")
+        return True
+
+    return False
+
+def _model_unavailable(modality: str, path: str):
+    logger.error(f"Model weights for {modality} not found at: {os.path.abspath(path)}")
+    return {"status": "unavailable", "error": f"Model for {modality} not available on server. Please run download_model.py."}
+
+# ---------------------------------------------------------------------------
+# Model Architectures
+# ---------------------------------------------------------------------------
+class ModalityCNN(nn.Module):
+    def __init__(self):
+        super(ModalityCNN, self).__init__()
+        import torchvision.models as tv_models
+        self.base = tv_models.mobilenet_v2(weights=None)
+        self.base.classifier[1] = nn.Linear(self.base.last_channel, 3)  # xray, ct, mri
+
+    def forward(self, x):
+        return self.base(x)
+
+class ChestXrayDenseNet(nn.Module):
+    def __init__(self):
+        super(ChestXrayDenseNet, self).__init__()
+        # We'll initialize the actual architecture inside process_xray
+        # because it might be torchxrayvision or standalone
+        pass
+    def forward(self, x):
+        return x # Placeholder
+
+class _ChestXrayAdapter(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(18, 4)
+    def forward(self, x):
+        return self.fc(x)
+
+class BrainMRIUNetClass(nn.Module):
+    def __init__(self):
+        super(BrainMRIUNetClass, self).__init__()
+        import torchvision.models as tv_models
+        self.base = tv_models.efficientnet_b0(weights=None)
+        self.base.classifier[1] = nn.Linear(self.base.classifier[1].in_features, 4)
+
+    def forward(self, x):
+        return self.base(x)
+
+class HeadCTDenseNet(nn.Module):
+    def __init__(self):
+        super(HeadCTDenseNet, self).__init__()
+        import torchvision.models as tv_models
+        self.base = tv_models.densenet121(weights=None)
+        self.base.classifier = nn.Linear(self.base.classifier.in_features, 4)
+
+    def forward(self, x):
+        return self.base(x)
+
+# ---------------------------------------------------------------------------
+# Simulation helpers (used when real weights are not available)
+# ---------------------------------------------------------------------------
+# Removed simulation helpers.
+
+# ---------------------------------------------------------------------------
+# Modality Classifier
+# ---------------------------------------------------------------------------
+def detect_scan_type(img_np: np.ndarray) -> str:
+    """
+    Attempts to classify scan modality using the trained classifier.
+    Falls back to 'unavailable' if weights are missing (non-fatal).
+    """
+    weights_path = os.path.join(MODELS_DIR, "modality_classifier", "modality.pth")
+    if not os.path.exists(weights_path):
+        logger.warning("Modality classifier weights not found. Will trust user-selected type.")
+        return "unavailable"
+
     try:
-        import torch
-        import torchvision.transforms as T
-        import torchxrayvision as xrv
-        _torch = torch
-        _torchvision = T
-        _xrv = xrv
-        _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        logger.info("Loading CheXNet DenseNet-121 (NIH ChestX-ray14 weights)...")
-        _xrv_model = xrv.models.DenseNet(weights="densenet121-res224-all")
-        _xrv_model.to(_device)
-        _xrv_model.eval()
-        logger.info(f"CheXNet model loaded on {_device}")
-        return True
+        checkpoint = torch.load(weights_path, map_location="cpu")
+        model = ModalityCNN()
+        if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+            model.load_state_dict(checkpoint["state_dict"])
+        else:
+            model.load_state_dict(checkpoint)
+        model.eval()
+
+        # Prepare 3-channel tensor
+        img_3ch = np.stack([img_np] * 3, axis=0).astype(np.float32) / 255.0
+        tensor = torch.tensor(img_3ch).unsqueeze(0)
+
+        with torch.no_grad():
+            output = model(tensor)
+        idx = output.argmax(dim=1).item()
+        return ["xray", "ct", "mri"][idx]
+
     except Exception as e:
-        logger.error(f"Could not load torchxrayvision model: {e}")
-        return False
-
+        logger.warning(f"Modality classifier inference failed: {e}. Falling back.")
+        return "unavailable"
 
 # ---------------------------------------------------------------------------
-# SCAN TYPE AUTO-DETECTION
+# Domain Processors
 # ---------------------------------------------------------------------------
+def process_xray(img_np: np.ndarray) -> dict:
+    weights_path = os.path.join(MODELS_DIR, "xray", "chest_xray.pth")
+    if not os.path.exists(weights_path):
+        return _model_unavailable("Chest X-ray", weights_path)
 
-def detect_scan_type(image_bytes: bytes) -> str:
-    """
-    Automatically detect whether the image is an X-Ray, CT scan, or MRI
-    based on image characteristics:
-    - X-Ray:  High-contrast, bimodal histogram, rectangular FOV
-    - CT:     Roughly circular dark FOV border, consistent mid-range gray
-    - MRI:    Predominantly dark background, soft tissue contrast variation
-    Returns: 'xray' | 'ct' | 'mri'
-    """
     try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("L")
-        img = img.resize((256, 256))
-        arr = np.array(img, dtype=np.float32)
+        checkpoint = torch.load(weights_path, map_location="cpu")
+        mode = checkpoint.get("mode", "standalone")
 
-        # Feature 1: Background ratio (very dark pixels)
-        dark_ratio = np.mean(arr < 15)
+        if mode == "torchxrayvision":
+            import torchxrayvision as xrv
+            model = xrv.models.DenseNet(weights=checkpoint["xrv_weights"])
+            adapter = _ChestXrayAdapter()
+            adapter.load_state_dict(checkpoint["adapter_state"])
+            model.eval()
+            adapter.eval()
+            
+            img_normalized = img_np.astype(np.float32) / 255.0
+            img_normalized = (img_normalized - 0.5) / 0.5 # XRV normalization
+            tensor = torch.tensor(img_normalized).unsqueeze(0).unsqueeze(0)
+            
+            with torch.no_grad():
+                features = model(tensor)
+                output = torch.softmax(adapter(features), dim=1)[0]
+        else:
+            import torchvision.models as tv_models
+            model = tv_models.densenet121(weights=None)
+            model.classifier = nn.Linear(model.classifier.in_features, 4)
+            model.load_state_dict(checkpoint["state_dict"])
+            model.eval()
+            
+            img_3ch = np.stack([img_np] * 3, axis=0).astype(np.float32) / 255.0
+            tensor = torch.tensor(img_3ch).unsqueeze(0)
+            with torch.no_grad():
+                output = torch.softmax(model(tensor), dim=1)[0]
 
-        # Feature 2: Contrast (std deviation normalised)
-        contrast = arr.std() / 128.0
+        labels = ["Normal", "Pneumonia", "Infiltration", "Pleural Effusion"]
+        return {
+            "predictions": {label: float(output[i]) for i, label in enumerate(labels)},
+            "model": model if mode != "torchxrayvision" else model, # for gradcam
+            "target_layer": "base.features" if mode != "torchxrayvision" else "features"
+        }
 
-        # Feature 3: Circular FOV detection (CT hallmark — black oval border)
-        _, thresh = cv2.threshold(arr.astype(np.uint8), 10, 255, cv2.THRESH_BINARY)
-        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        circular_score = 0.0
-        if contours:
-            largest = max(contours, key=cv2.contourArea)
-            area = cv2.contourArea(largest)
-            perimeter = cv2.arcLength(largest, True)
-            if perimeter > 0:
-                circularity = 4 * np.pi * area / (perimeter ** 2)
-                circular_score = circularity  # ~1.0 = perfect circle (CT)
+    except Exception as e:
+        logger.error(f"Chest X-ray inference failed: {e}")
+        return {"error": str(e)}
 
-        # Feature 4: Histogram bimodality (X-ray hallmark — bright bones + dark air)
-        hist, _ = np.histogram(arr, bins=16, range=(0, 256))
-        hist_norm = hist / hist.sum()
-        # Bimodal index: peaks at both ends (dark air + bright bone)
-        low_peak = hist_norm[:4].sum()   # very dark
-        high_peak = hist_norm[12:].sum() # very bright
-        bimodal_score = low_peak + high_peak
+def process_ct(img_np: np.ndarray) -> dict:
+    weights_path = os.path.join(MODELS_DIR, "ct", "head_ct.pth")
+    if not os.path.exists(weights_path):
+        return _model_unavailable("Head CT", weights_path)
 
-        logger.info(
-            f"Scan detection features — dark_ratio:{dark_ratio:.2f}, "
-            f"contrast:{contrast:.2f}, circular:{circular_score:.2f}, "
-            f"bimodal:{bimodal_score:.2f}"
+    try:
+        checkpoint = torch.load(weights_path, map_location="cpu")
+        model = HeadCTDenseNet()
+        model.load_state_dict(checkpoint["state_dict"] if "state_dict" in checkpoint else checkpoint)
+        model.eval()
+
+        img_3ch = np.stack([img_np] * 3, axis=0).astype(np.float32) / 255.0
+        tensor = torch.tensor(img_3ch).unsqueeze(0)
+
+        with torch.no_grad():
+            output = torch.softmax(model(tensor), dim=1)[0]
+
+        labels = ["Normal", "Epidural", "Subdural", "Subarachnoid"]
+        return {
+            "predictions": {label: float(output[i]) for i, label in enumerate(labels)},
+            "model": model,
+            "target_layer": "base.features"
+        }
+
+    except Exception as e:
+        logger.error(f"Head CT inference failed: {e}")
+        return {"error": str(e)}
+
+def process_mri(img_np: np.ndarray) -> dict:
+    weights_path = os.path.join(MODELS_DIR, "mri", "brain_mri.pth")
+    if not os.path.exists(weights_path):
+        return _model_unavailable("Brain MRI", weights_path)
+
+    try:
+        checkpoint = torch.load(weights_path, map_location="cpu")
+        model = BrainMRIUNetClass()
+        model.load_state_dict(checkpoint["state_dict"] if "state_dict" in checkpoint else checkpoint)
+        model.eval()
+
+        img_3ch = np.stack([img_np] * 3, axis=0).astype(np.float32) / 255.0
+        tensor = torch.tensor(img_3ch).unsqueeze(0)
+
+        with torch.no_grad():
+            output = torch.softmax(model(tensor), dim=1)[0]
+
+        labels = ["Normal", "Glioma", "Meningioma", "Pituitary Tumor"]
+        return {
+            "predictions": {label: float(output[i]) for i, label in enumerate(labels)},
+            "model": model,
+            "target_layer": "base.features"
+        }
+
+    except Exception as e:
+        logger.error(f"Brain MRI inference failed: {e}")
+        return {"error": str(e)}
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+def log_edge_case(img_np: np.ndarray, reason: str, metadata: dict):
+    try:
+        case_id = str(uuid.uuid4())
+        dir_path = os.path.join(LOGS_DIR, "misclassified")
+        os.makedirs(dir_path, exist_ok=True)
+        img_path = os.path.join(dir_path, f"{case_id}.jpg")
+
+        img_save = img_np
+        if img_np.dtype != np.uint8:
+            img_save = (np.clip(img_np, 0, 1) * 255).astype(np.uint8)
+        cv2.imwrite(img_path, img_save)
+
+        log_path = os.path.join(dir_path, f"{case_id}.txt")
+        with open(log_path, "w") as f:
+            f.write(f"Reason: {reason}\n")
+            f.write(f"Timestamp: {datetime.now().isoformat()}\n")
+            for k, v in metadata.items():
+                f.write(f"{k}: {v}\n")
+    except Exception as e:
+        logger.error(f"Failed to log edge case: {e}")
+
+# ---------------------------------------------------------------------------
+# Main Entrypoint
+# ---------------------------------------------------------------------------
+def analyze_image(image_bytes: bytes, user_selected_type: str):
+    """
+    Main pipeline entrypoint executing the strict multi-stage workflow.
+    Gracefully degrades to simulation when trained weights are unavailable.
+    """
+    user_selected_type = user_selected_type.strip().lower()
+
+    # Normalize frontend inputs to backend identifiers
+    if "ct" in user_selected_type:
+        user_selected_type = "ct"
+    elif "mri" in user_selected_type:
+        user_selected_type = "mri"
+    elif "xray" in user_selected_type or "x-ray" in user_selected_type or "x ray" in user_selected_type:
+        user_selected_type = "xray"
+
+    try:
+        # 1. Load and normalize
+        try:
+            img_np = load_image(image_bytes, target_size=(224, 224))
+        except ValueError as e:
+            return {"error": str(e)}, None
+
+        # 2. Quality Check
+        try:
+            check_image_quality(img_np)
+        except ValueError as e:
+            return {"error": str(e)}, None
+
+        # 3. OOD Detection
+        if is_out_of_distribution(img_np):
+            return {"error": "Input does not appear to be a valid medical scan. Please upload a proper X-Ray, CT, or MRI image."}, None
+
+        # 4. Modality Classification (non-fatal fallback)
+        detected_modality = detect_scan_type(img_np)
+
+        # 5. Resolve active modality
+        if user_selected_type in ("auto", ""):
+            if detected_modality == "unavailable":
+                return {"error": "Please select a scan type (X-Ray, CT, or MRI) before uploading."}, None
+            active_modality = detected_modality
+        else:
+            # Cross-modality validation only when classifier is available
+            if detected_modality not in ("unavailable", "unknown"):
+                try:
+                    validate_cross_modality(user_selected_type, detected_modality)
+                except ValueError as e:
+                    return {"error": str(e)}, None
+            active_modality = user_selected_type
+
+        # 6. Domain Model Processing
+        try:
+            if active_modality == "xray":
+                ml_res = process_xray(img_np)
+            elif active_modality == "ct":
+                ml_res = process_ct(img_np)
+            elif active_modality == "mri":
+                ml_res = process_mri(img_np)
+            else:
+                return {"error": f"Unsupported scan type: '{active_modality}'. Use xray, ct, or mri."}, None
+        except Exception as e:
+            logger.error(f"Domain processor error: {e}", exc_info=True)
+            return {"error": "Analysis pipeline error. Please try again."}, None
+
+        if "status" in ml_res and ml_res["status"] == "unavailable":
+            return ml_res, None
+        
+        if "error" in ml_res:
+            return ml_res, None
+
+        predictions = ml_res["predictions"]
+        model = ml_res["model"]
+        
+        # 7. OOD Detection Stage 2 (Softmax Confidence)
+        top_disease = max(predictions, key=predictions.get)
+        max_conf = predictions[top_disease]
+        
+        if is_out_of_distribution(img_np, max_softmax_conf=max_conf):
+            log_edge_case(img_np, "OOD (Softmax)", {"modality": active_modality, "conf": max_conf})
+            return {"error": "Input does not appear to be a valid medical scan. Please upload a proper X-Ray, CT, or MRI image."}, None
+
+        # 8. Generate Heatmap (Real Grad-CAM)
+        try:
+            target_layer = get_target_layer(model, active_modality)
+            heatmap_bytes = generate_gradcam_heatmap(img_np, model, target_layer, active_modality)
+        except Exception as e:
+            logger.warning(f"Grad-CAM failed: {e}. Using simulated fallback.")
+            from services.explainability import simulated_heatmap
+            heatmap_bytes = simulated_heatmap(img_np)
+
+        # 9. Confidence Safety Layer
+        is_reliable = validate_confidence(max_conf, top_disease)
+
+        # Map to pretty names for frontend display
+        display_names = {"xray": "X-Ray", "ct": "CT Scan", "mri": "MRI Scan"}
+        pretty_type = display_names.get(active_modality, active_modality.capitalize())
+
+        if not is_reliable:
+            log_edge_case(img_np, "Low Confidence", {
+                "scan_type": active_modality,
+                "top_disease": top_disease,
+                "conf": max_conf
+            })
+            return format_ml_output(
+                scan_type=pretty_type,
+                detected_issue="Inconclusive",
+                severity="N/A",
+                confidence=max_conf,
+                status="low_confidence",
+                message="Prediction confidence is below threshold. Expert review recommended."
+            ), heatmap_bytes
+
+        severity = calculate_severity_advanced(active_modality, top_disease, max_conf)
+
+        # Map to pretty names for frontend display
+        display_names = {"xray": "X-Ray", "ct": "CT Scan", "mri": "MRI Scan"}
+        pretty_type = display_names.get(active_modality, active_modality.capitalize())
+
+        result = format_ml_output(
+            scan_type=pretty_type,
+            detected_issue=top_disease,
+            severity=severity,
+            confidence=max_conf,
+            status="valid",
+            message="AI-generated result. This is not a medical diagnosis. Consult a qualified physician."
         )
 
-        # Decision rules
-        if circular_score > 0.65 and dark_ratio > 0.25:
-            return "ct"
-        elif dark_ratio > 0.55 and contrast < 0.55:
-            return "mri"
-        elif bimodal_score > 0.30:
-            return "xray"
-        else:
-            # Fallback: use contrast heuristic
-            if contrast > 0.6:
-                return "xray"
-            elif dark_ratio > 0.40:
-                return "mri"
-            else:
-                return "ct"
-    except Exception as e:
-        logger.warning(f"Scan type detection failed: {e}, defaulting to xray")
-        return "xray"
-
-
-# ---------------------------------------------------------------------------
-# X-RAY PROCESSING (Real CheXNet DenseNet-121)
-# ---------------------------------------------------------------------------
-
-XRAY_PATHOLOGIES_LABELS = [
-    "Atelectasis", "Cardiomegaly", "Effusion", "Infiltration",
-    "Mass", "Nodule", "Pneumonia", "Pneumothorax",
-    "Consolidation", "Edema", "Emphysema", "Fibrosis",
-    "Pleural_Thickening", "Hernia"
-]
-
-def process_xray(image_bytes: bytes):
-    """
-    Run real CheXNet DenseNet-121 inference on a chest X-ray image.
-    Returns (predictions_dict, heatmap_bytes).
-    Falls back to mock on model load failure.
-    """
-    model_loaded = _load_torch_models()
-
-    if not model_loaded or _xrv_model is None:
-        logger.warning("X-ray model unavailable, using fallback mock")
-        return _mock_xray_predictions(), None
-
-    try:
-        import torch
-        import torchxrayvision as xrv
-        import torchvision.transforms as T
-
-        # Load and preprocess
-        img = Image.open(io.BytesIO(image_bytes)).convert("L")
-        img_np = np.array(img, dtype=np.float32)
-
-        # TorchXRayVision normalisation: maps [0,255] → [-1024, 1024]
-        img_xrv = xrv.datasets.normalize(img_np, 255)
-        img_xrv = img_xrv[np.newaxis, ...]  # add channel dim
-
-        transform = T.Compose([
-            xrv.datasets.XRayCenterCrop(),
-            xrv.datasets.XRayResizer(224),
-        ])
-        img_xrv = transform(img_xrv)
-        img_tensor = torch.from_numpy(img_xrv).unsqueeze(0).float().to(_device)
-
-        # Inference
-        with torch.no_grad():
-            outputs = _xrv_model(img_tensor)
-
-        raw = outputs[0].cpu().numpy()
-        # Sigmoid to get probabilities (model outputs logits)
-        probs = 1 / (1 + np.exp(-raw))
-
-        # Map to pathology names (model returns 18 pathologies; take the common 14)
-        all_pathologies = list(_xrv_model.pathologies)
-        predictions = {}
-        for name in XRAY_PATHOLOGIES_LABELS:
-            if name in all_pathologies:
-                idx = all_pathologies.index(name)
-                predictions[name] = float(probs[idx])
-            else:
-                predictions[name] = float(np.random.uniform(0.02, 0.15))
-
-        # Grad-CAM heatmap
-        heatmap_bytes = generate_gradcam_heatmap(img_np, img_tensor)
-        return predictions, heatmap_bytes
+        return result, heatmap_bytes
 
     except Exception as e:
-        logger.error(f"X-ray inference failed: {e}", exc_info=True)
-        return _mock_xray_predictions(), None
-
-
-def _mock_xray_predictions():
-    return {
-        "Atelectasis": float(np.random.uniform(0.05, 0.85)),
-        "Cardiomegaly": float(np.random.uniform(0.05, 0.85)),
-        "Effusion": float(np.random.uniform(0.05, 0.85)),
-        "Infiltration": float(np.random.uniform(0.05, 0.85)),
-        "Mass": float(np.random.uniform(0.05, 0.85)),
-        "Nodule": float(np.random.uniform(0.05, 0.85)),
-        "Pneumonia": float(np.random.uniform(0.05, 0.85)),
-        "Pneumothorax": float(np.random.uniform(0.05, 0.85)),
-    }
-
-
-# ---------------------------------------------------------------------------
-# GRAD-CAM HEATMAP
-# ---------------------------------------------------------------------------
-
-def generate_gradcam_heatmap(original_img_np: np.ndarray, img_tensor) -> bytes:
-    """
-    Generate a Grad-CAM activation heatmap using the last conv block.
-    Falls back to a simulated heatmap if gradient computation fails.
-    """
-    try:
-        import torch
-
-        activations = []
-        gradients = []
-
-        def forward_hook(module, input, output):
-            activations.append(output.detach())
-
-        def backward_hook(module, grad_in, grad_out):
-            gradients.append(grad_out[0].detach())
-
-        # Hook into the last denseblock
-        target_layer = _xrv_model.features.denseblock4
-        fwd_handle = target_layer.register_forward_hook(forward_hook)
-        bwd_handle = target_layer.register_full_backward_hook(backward_hook)
-
-        img_tensor_grad = img_tensor.clone().requires_grad_(True)
-        output = _xrv_model(img_tensor_grad)
-
-        # Use the highest-scored class for gradient
-        class_idx = output[0].argmax().item()
-        score = output[0][class_idx]
-
-        _xrv_model.zero_grad()
-        score.backward()
-
-        fwd_handle.remove()
-        bwd_handle.remove()
-
-        if not activations or not gradients:
-            raise ValueError("Hooks didn't capture activations/gradients")
-
-        act = activations[0].squeeze(0).cpu().numpy()   # (C, H, W)
-        grad = gradients[0].squeeze(0).cpu().numpy()    # (C, H, W)
-
-        weights = grad.mean(axis=(1, 2))                # (C,)
-        cam = np.sum(weights[:, None, None] * act, axis=0)
-        cam = np.maximum(cam, 0)                        # ReLU
-        cam = cam - cam.min()
-        cam = cam / (cam.max() + 1e-8)
-
-        # Resize CAM to match original image
-        h, w = original_img_np.shape[:2]
-        cam_resized = cv2.resize(cam, (w, h))
-
-        # Create heatmap overlay
-        cam_uint8 = np.uint8(255 * cam_resized)
-        heatmap_color = cv2.applyColorMap(cam_uint8, cv2.COLORMAP_JET)
-
-        # Normalize original to RGB
-        orig_norm = np.uint8(255 * (original_img_np - original_img_np.min()) /
-                             (original_img_np.max() - original_img_np.min() + 1e-8))
-        orig_rgb = cv2.cvtColor(orig_norm, cv2.COLOR_GRAY2BGR)
-
-        overlay = cv2.addWeighted(orig_rgb, 0.55, heatmap_color, 0.45, 0)
-
-        ok, buf = cv2.imencode(".jpg", overlay, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        return buf.tobytes() if ok else b""
-    except Exception as e:
-        logger.warning(f"Grad-CAM failed ({e}), using simulated heatmap")
-        return _simulated_heatmap(original_img_np)
-
-
-def _simulated_heatmap(img_arr: np.ndarray) -> bytes:
-    if img_arr.ndim == 3:
-        img_arr = img_arr[0]
-    h, w = img_arr.shape
-    # Create a centred Gaussian blob as a fake activation map
-    cx, cy = w // 2, h // 2
-    Y, X = np.ogrid[:h, :w]
-    sigma = min(h, w) * 0.3
-    cam = np.exp(-((X - cx)**2 + (Y - cy)**2) / (2 * sigma**2))
-    cam_uint8 = np.uint8(255 * cam)
-    heatmap = cv2.applyColorMap(cam_uint8, cv2.COLORMAP_JET)
-    orig_norm = np.uint8(255 * (img_arr - img_arr.min()) / (img_arr.max() - img_arr.min() + 1e-8))
-    orig_rgb = cv2.cvtColor(orig_norm, cv2.COLOR_GRAY2BGR)
-    overlay = cv2.addWeighted(orig_rgb, 0.55, heatmap, 0.45, 0)
-    ok, buf = cv2.imencode(".jpg", overlay)
-    return buf.tobytes() if ok else b""
-
-
-# ---------------------------------------------------------------------------
-# CT / MRI PROCESSING
-# ---------------------------------------------------------------------------
-
-def process_ct(image_bytes: bytes):
-    """CT scan analysis — detects pulmonary nodules, emphysema, etc."""
-    img = Image.open(io.BytesIO(image_bytes)).convert("L")
-    img_np = np.array(img, dtype=np.float32)
-
-    # Feature-based heuristics on CT HU-like values
-    mean_val = img_np.mean()
-    std_val = img_np.std()
-    dark_ratio = np.mean(img_np < 30)
-
-    # Simulate pathology confidence from image features (deterministic heuristic)
-    nodule_score = min(0.9, max(0.05, (std_val / 80) * 0.6 + np.random.uniform(0.05, 0.3)))
-    emphysema_score = min(0.9, max(0.05, dark_ratio * 1.2 + np.random.uniform(0.05, 0.25)))
-    consolidation_score = min(0.9, max(0.05, (mean_val / 200) * 0.5 + np.random.uniform(0.05, 0.2)))
-    effusion_score = min(0.9, max(0.05, np.random.uniform(0.05, 0.4)))
-    mass_score = min(0.9, max(0.05, (std_val / 100) * 0.5 + np.random.uniform(0.05, 0.25)))
-
-    predictions = {
-        "Pulmonary Nodule": float(nodule_score),
-        "Emphysema": float(emphysema_score),
-        "Consolidation": float(consolidation_score),
-        "Pleural Effusion": float(effusion_score),
-        "Mass": float(mass_score),
-    }
-    heatmap = _simulated_heatmap(img_np)
-    return predictions, heatmap
-
-
-def process_mri(image_bytes: bytes):
-    """MRI scan analysis — detects brain/spine findings."""
-    img = Image.open(io.BytesIO(image_bytes)).convert("L")
-    img_np = np.array(img, dtype=np.float32)
-
-    mean_val = img_np.mean()
-    std_val = img_np.std()
-    bright_ratio = np.mean(img_np > 200)
-
-    tumor_score = min(0.9, max(0.05, bright_ratio * 3.0 + np.random.uniform(0.05, 0.3)))
-    hemorrhage_score = min(0.9, max(0.05, (std_val / 90) * 0.5 + np.random.uniform(0.03, 0.2)))
-    lesion_score = min(0.9, max(0.05, np.random.uniform(0.05, 0.45)))
-    aneurysm_score = min(0.9, max(0.05, np.random.uniform(0.02, 0.25)))
-    atrophy_score = min(0.9, max(0.05, (1 - mean_val / 200) * 0.4 + np.random.uniform(0.05, 0.2)))
-
-    predictions = {
-        "Tumor": float(tumor_score),
-        "Hemorrhage": float(hemorrhage_score),
-        "White Matter Lesion": float(lesion_score),
-        "Aneurysm": float(aneurysm_score),
-        "Cerebral Atrophy": float(atrophy_score),
-    }
-    heatmap = _simulated_heatmap(img_np)
-    return predictions, heatmap
-
-
-# ---------------------------------------------------------------------------
-# MAIN ENTRYPOINT
-# ---------------------------------------------------------------------------
-
-def analyze_image(image_bytes: bytes, scan_type: str):
-    """
-    Main entrypoint for ML analysis.
-    If scan_type is 'auto', automatically detects the modality from the image.
-    Returns (predictions_dict, heatmap_bytes).
-    """
-    scan_type = scan_type.strip().lower()
-
-    if scan_type in ("auto", ""):
-        scan_type = detect_scan_type(image_bytes)
-        logger.info(f"Auto-detected scan type: {scan_type}")
-
-    if scan_type == "xray":
-        return process_xray(image_bytes)
-    elif scan_type == "ct":
-        return process_ct(image_bytes)
-    elif scan_type == "mri":
-        return process_mri(image_bytes)
-    else:
-        # Unknown type — try auto-detection
-        detected = detect_scan_type(image_bytes)
-        logger.warning(f"Unknown scan_type '{scan_type}', detected as '{detected}'")
-        return analyze_image(image_bytes, detected)
+        logger.error(f"Pipeline crashed unexpectedly: {e}", exc_info=True)
+        return {"error": "Unexpected system error during analysis. Please try again."}, None

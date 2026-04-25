@@ -1,0 +1,5 @@
+Reason: Low Confidence
+Timestamp: 2026-04-24T20:27:37.420274
+scan_type: xray
+top_disease: Normal
+conf: 0.4004403819587139

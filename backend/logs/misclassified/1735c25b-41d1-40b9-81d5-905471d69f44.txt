@@ -1,0 +1,4 @@
+Reason: OOD (Softmax)
+Timestamp: 2026-04-25T19:10:53.280322
+modality: xray
+conf: 0.3529175817966461
